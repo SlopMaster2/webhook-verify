@@ -143,7 +143,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::core::VerifyOptions;
-use crate::core::crypto::verify_hmac_sha256;
+use crate::core::crypto::{
+    SignatureEncoding, SignatureReasonOverrides, decode_signature_with_reasons, verify_hmac_sha256,
+};
 use crate::core::error::VerifyError;
 use crate::core::headers::HeaderMap;
 use crate::core::replay::{MILLIS_PER_SECOND, check_replay, parse_millis};
@@ -216,7 +218,18 @@ pub(crate) fn verify(
             reason: "Contentful signs the request URL; set VerifyOptions::request_url",
         })?;
 
-    let provided = parse_signature(signature_value)?;
+    // Contentful words a non-hex value as "not valid hex" rather than the
+    // canonical "not valid hexadecimal", so keep that `reason` here.
+    let provided = decode_signature_with_reasons(
+        SIGNATURE_HEADER,
+        signature_value,
+        SignatureEncoding::Hex,
+        SIGNATURE_LEN_BYTES,
+        SignatureReasonOverrides {
+            invalid_encoding: Some("signature is not valid hex"),
+            ..SignatureReasonOverrides::default()
+        },
+    )?;
     let key = signing_key(secret.as_bytes())?;
     let signed_header_names: Vec<String> =
         parse_signed_header_names(headers, signed_headers_value)?;
@@ -265,32 +278,6 @@ fn signing_key(secret: &[u8]) -> Result<&[u8], VerifyError> {
         });
     }
     Ok(secret)
-}
-
-/// Parses `x-contentful-signature` into its 32 decoded signature bytes.
-///
-/// The value is bare lowercase hex with no prefix. Every failure mode maps to
-/// a distinct error variant so callers can tell malformed-request noise from
-/// signature-mismatch signals (`spec.md` §2.1).
-fn parse_signature(value: &str) -> Result<Vec<u8>, VerifyError> {
-    if value.is_empty() {
-        return Err(VerifyError::MalformedHeader {
-            header: SIGNATURE_HEADER,
-            reason: "header is empty",
-        });
-    }
-
-    let bytes = hex::decode(value).map_err(|_| VerifyError::BadEncoding {
-        reason: "signature is not valid hex",
-    })?;
-
-    if bytes.len() != SIGNATURE_LEN_BYTES {
-        return Err(VerifyError::BadEncoding {
-            reason: "signature does not decode to 32 bytes",
-        });
-    }
-
-    Ok(bytes)
 }
 
 /// Parses the comma-separated `x-contentful-signed-headers` list into the
