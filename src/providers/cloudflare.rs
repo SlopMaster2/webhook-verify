@@ -38,7 +38,9 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::core::crypto::verify_hmac_sha256;
+use crate::core::crypto::{
+    SignatureEncoding, SignatureReasonOverrides, decode_signature_with_reasons, verify_hmac_sha256,
+};
 use crate::core::error::VerifyError;
 use crate::core::headers::HeaderMap;
 use crate::core::options::VerifyOptions;
@@ -74,7 +76,18 @@ pub(crate) fn verify(
 
     let (time_raw, signature_value) = parse_header(value)?;
     let timestamp = parse_timestamp(SIGNATURE_HEADER, &time_raw)?;
-    let provided = parse_signature(&signature_value)?;
+    // The empty case is a present-but-empty `sig1` field, not an empty whole
+    // header, so keep that distinct `reason` at this call site.
+    let provided = decode_signature_with_reasons(
+        SIGNATURE_HEADER,
+        &signature_value,
+        SignatureEncoding::Hex,
+        SIGNATURE_LEN_BYTES,
+        SignatureReasonOverrides {
+            empty: Some("signature value is empty"),
+            ..SignatureReasonOverrides::default()
+        },
+    )?;
 
     // Signed string is `{time_as_sent}.{raw_body}`; the time substring is
     // reused verbatim so whatever was actually signed is what gets verified.
@@ -152,32 +165,6 @@ fn parse_header(value: &str) -> Result<(String, String), VerifyError> {
     })?;
 
     Ok((time.to_string(), sig1.to_string()))
-}
-
-/// Decodes the hex `sig1` value into its 32 raw signature bytes.
-///
-/// Cloudflare emits lowercase hex; `hex::decode` accepts both cases, which is
-/// fine since the comparison against the expected HMAC is constant-time.
-/// Every failure mode maps to a distinct error variant (`spec.md` §2.1).
-fn parse_signature(value: &str) -> Result<Vec<u8>, VerifyError> {
-    if value.is_empty() {
-        return Err(VerifyError::MalformedHeader {
-            header: SIGNATURE_HEADER,
-            reason: "signature value is empty",
-        });
-    }
-
-    let bytes = hex::decode(value).map_err(|_| VerifyError::BadEncoding {
-        reason: "signature is not valid hexadecimal",
-    })?;
-
-    if bytes.len() != SIGNATURE_LEN_BYTES {
-        return Err(VerifyError::BadEncoding {
-            reason: "signature does not decode to 32 bytes",
-        });
-    }
-
-    Ok(bytes)
 }
 
 #[cfg(test)]

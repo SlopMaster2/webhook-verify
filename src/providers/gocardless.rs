@@ -32,10 +32,10 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use alloc::vec::Vec;
-
 use crate::core::VerifyOptions;
-use crate::core::crypto::verify_hmac_sha256;
+use crate::core::crypto::{
+    SignatureEncoding, SignatureReasonOverrides, decode_signature_with_reasons, verify_hmac_sha256,
+};
 use crate::core::error::VerifyError;
 use crate::core::headers::HeaderMap;
 use crate::core::secret::Secret;
@@ -58,7 +58,18 @@ pub(crate) fn verify(
             header: SIGNATURE_HEADER,
         })?;
 
-    let provided = parse_signature(value)?;
+    // GoCardless words a non-hex value as "not valid hex" rather than the
+    // canonical "not valid hexadecimal", so keep that `reason` here.
+    let provided = decode_signature_with_reasons(
+        SIGNATURE_HEADER,
+        value,
+        SignatureEncoding::Hex,
+        SIGNATURE_LEN_BYTES,
+        SignatureReasonOverrides {
+            invalid_encoding: Some("signature is not valid hex"),
+            ..SignatureReasonOverrides::default()
+        },
+    )?;
 
     // The HMAC is computed after parsing succeeds and compared in constant
     // time; no early exit depends on *how* wrong the signature is.
@@ -67,33 +78,6 @@ pub(crate) fn verify(
     } else {
         Err(VerifyError::SignatureMismatch)
     }
-}
-
-/// Parses `Webhook-Signature` into its 32 decoded signature bytes.
-///
-/// The value carries no `sha256=` prefix — it is bare lowercase hex (64
-/// characters, exactly the length of the SHA-256 digest). Every failure mode
-/// maps to a distinct error variant so callers can tell malformed-request
-/// noise from signature-mismatch signals (`spec.md` §2.1).
-fn parse_signature(value: &str) -> Result<Vec<u8>, VerifyError> {
-    if value.is_empty() {
-        return Err(VerifyError::MalformedHeader {
-            header: SIGNATURE_HEADER,
-            reason: "header is empty",
-        });
-    }
-
-    let bytes = hex::decode(value).map_err(|_| VerifyError::BadEncoding {
-        reason: "signature is not valid hex",
-    })?;
-
-    if bytes.len() != SIGNATURE_LEN_BYTES {
-        return Err(VerifyError::BadEncoding {
-            reason: "signature does not decode to 32 bytes",
-        });
-    }
-
-    Ok(bytes)
 }
 
 #[cfg(test)]

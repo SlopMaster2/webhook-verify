@@ -205,6 +205,31 @@ pub(crate) enum SignatureEncoding {
     Base64,
 }
 
+/// Optional overrides for the two value-derived `reason` strings
+/// [`decode_signature_with_reasons`] reports.
+///
+/// The canonical wording (`None` on both axes) is what almost every provider
+/// uses. A provider keeps an override at its call site when its observable
+/// error payload genuinely differs without changing the error *variant*:
+///
+/// - a signature parsed out of a `key=value` header is a *field value*, so an
+///   empty one is `"signature value is empty"` rather than the whole-header
+///   `"header is empty"`;
+/// - a couple of providers word a non-hex value as `"signature is not valid
+///   hex"` instead of the canonical `"signature is not valid hexadecimal"`.
+///
+/// Carrying the strings verbatim at the call site keeps this de-duplication
+/// behavior-preserving (`spec.md` §2.1): only the parsing logic moves, not the
+/// messages.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SignatureReasonOverrides {
+    /// `reason` for an empty value; defaults to `"header is empty"`.
+    pub(crate) empty: Option<&'static str>,
+    /// `reason` for a value that fails the selected encoding; defaults to the
+    /// canonical wording for that encoding.
+    pub(crate) invalid_encoding: Option<&'static str>,
+}
+
 /// Decodes a provider signature header value of the crate's canonical
 /// single-signature shape, with the one error mapping every such provider
 /// shares: an empty value is [`VerifyError::MalformedHeader`] ("header is
@@ -223,28 +248,57 @@ pub(crate) enum SignatureEncoding {
 /// another digest size's wording. A fixed `sha256=`/`sha1=`/`v0=` prefix is
 /// modelled by [`decode_prefixed_signature`]; a provider whose header is a
 /// rotation list or otherwise not one bare or prefixed digest keeps its own
-/// parser — this is not "one parser to rule them all".
+/// parser — this is not "one parser to rule them all". Providers whose two
+/// value-derived messages differ keep those messages at the call site via
+/// [`decode_signature_with_reasons`].
 pub(crate) fn decode_signature(
     header: &'static str,
     value: &str,
     encoding: SignatureEncoding,
     expected_len: usize,
 ) -> Result<alloc::vec::Vec<u8>, VerifyError> {
+    decode_signature_with_reasons(
+        header,
+        value,
+        encoding,
+        expected_len,
+        SignatureReasonOverrides::default(),
+    )
+}
+
+/// [`decode_signature`], with the two value-derived `reason` strings
+/// optionally overridden.
+///
+/// The error *variant* mapping — empty → `MalformedHeader`, decode/length
+/// failure → `BadEncoding` — is identical; only the human-readable `reason`
+/// can change. Keeping the parse in one place means the length and encoding
+/// checks still cannot drift between the providers that override wording.
+pub(crate) fn decode_signature_with_reasons(
+    header: &'static str,
+    value: &str,
+    encoding: SignatureEncoding,
+    expected_len: usize,
+    overrides: SignatureReasonOverrides,
+) -> Result<alloc::vec::Vec<u8>, VerifyError> {
     if value.is_empty() {
         return Err(VerifyError::MalformedHeader {
             header,
-            reason: "header is empty",
+            reason: overrides.empty.unwrap_or("header is empty"),
         });
     }
 
     let bytes = match encoding {
         SignatureEncoding::Hex => hex::decode(value).map_err(|_| VerifyError::BadEncoding {
-            reason: "signature is not valid hexadecimal",
+            reason: overrides
+                .invalid_encoding
+                .unwrap_or("signature is not valid hexadecimal"),
         })?,
         SignatureEncoding::Base64 => base64::engine::general_purpose::STANDARD
             .decode(value)
             .map_err(|_| VerifyError::BadEncoding {
-                reason: "signature is not valid standard base64",
+                reason: overrides
+                    .invalid_encoding
+                    .unwrap_or("signature is not valid standard base64"),
             })?,
     };
 
@@ -766,9 +820,9 @@ pub(crate) fn check_rsa_pkcs1v15_sha256(
 mod tests {
     use super::{
         ED25519_KEY_LEN, ED25519_SIG_LEN, PrefixedSignature, SignatureEncoding,
-        decode_prefixed_signature, decode_signature, is_all_nul_key, signature_length_reason,
-        verify_ed25519, verify_hmac_sha1, verify_hmac_sha256, verify_hmac_sha256_any,
-        verify_hmac_sha512,
+        SignatureReasonOverrides, decode_prefixed_signature, decode_signature,
+        decode_signature_with_reasons, is_all_nul_key, signature_length_reason, verify_ed25519,
+        verify_hmac_sha1, verify_hmac_sha256, verify_hmac_sha256_any, verify_hmac_sha512,
     };
     use crate::core::error::VerifyError;
     #[cfg(not(feature = "std"))]
@@ -1084,6 +1138,57 @@ mod tests {
             decode_signature("X-Sig", &short, SignatureEncoding::Hex, 32),
             Err(VerifyError::BadEncoding {
                 reason: "signature does not decode to 32 bytes",
+            })
+        );
+    }
+
+    /// The reason overrides change only the two value-derived strings, never
+    /// the error variants or the size-specific wrong-length wording.
+    #[test]
+    fn decode_signature_with_reasons_overrides_only_the_named_reasons() {
+        let overrides = SignatureReasonOverrides {
+            empty: Some("signature value is empty"),
+            invalid_encoding: Some("signature is not valid hex"),
+        };
+        assert_eq!(
+            decode_signature_with_reasons("X-Sig", "", SignatureEncoding::Hex, 32, overrides),
+            Err(VerifyError::MalformedHeader {
+                header: "X-Sig",
+                reason: "signature value is empty",
+            })
+        );
+        assert_eq!(
+            decode_signature_with_reasons(
+                "X-Sig",
+                "not hex!",
+                SignatureEncoding::Hex,
+                32,
+                overrides
+            ),
+            Err(VerifyError::BadEncoding {
+                reason: "signature is not valid hex",
+            })
+        );
+        let short = "00".repeat(20);
+        assert_eq!(
+            decode_signature_with_reasons("X-Sig", &short, SignatureEncoding::Hex, 32, overrides),
+            Err(VerifyError::BadEncoding {
+                reason: "signature does not decode to 32 bytes",
+            })
+        );
+
+        // A default override set is exactly the canonical mapping.
+        assert_eq!(
+            decode_signature_with_reasons(
+                "X-Sig",
+                "",
+                SignatureEncoding::Hex,
+                32,
+                SignatureReasonOverrides::default()
+            ),
+            Err(VerifyError::MalformedHeader {
+                header: "X-Sig",
+                reason: "header is empty",
             })
         );
     }
